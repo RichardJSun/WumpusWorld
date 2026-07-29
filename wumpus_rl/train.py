@@ -15,14 +15,15 @@ from pathlib import Path
 
 import numpy as np
 
+from .demonstrations import DemonstrationDataset, generate_demonstrations
 from .dqn import DQNAgent, ReplayBuffer, linear_epsilon
-from .env import WumpusWorldEnv
+from .env import Action, WumpusWorldEnv
+from .expert import ExpertDecision, NoGuessExpert
 from .scenarios import (
     ALL_LESSON_BOARDS,
     EMPTY_GOLD_BOARDS,
     PIT_LESSON_BOARDS,
     SHOOT_REQUIRED_BOARDS,
-    SHOOT_REQUIRED_DEMONSTRATIONS,
     Board,
 )
 
@@ -245,6 +246,7 @@ def evaluate(
     max_steps: int,
     turn_spam_penalty: float,
     revisit_move_reward: float,
+    safety_shield: bool = False,
 ) -> tuple[float, float]:
     """Measure a greedy policy without exploration or weight updates."""
 
@@ -260,11 +262,18 @@ def evaluate(
     for episode in range(episodes):
         # A different seed produces an unseen random board for each episode.
         observation, _ = env.reset(seed=seed + episode)
+        shield = NoGuessExpert(size=env.size) if safety_shield else None
         episode_return = 0.0
         while True:
+            shield_decision, action_mask = safety_decision_and_mask(
+                shield, observation, env.action_space.n
+            )
+            action = agent.act(observation, action_mask=action_mask)
+            if shield is not None and shield_decision is not None:
+                shield.record_action(Action(action), shield_decision)
             observation, reward, terminated, truncated, info = env.step(
                 # epsilon defaults to zero, so evaluation is fully greedy.
-                agent.act(observation)
+                action
             )
             episode_return += reward
             if terminated or truncated:
@@ -274,7 +283,36 @@ def evaluate(
     return successes / episodes, float(np.mean(returns))
 
 
+def safety_decision_and_mask(
+    shield: NoGuessExpert | None,
+    observation: np.ndarray,
+    action_count: int,
+) -> tuple[ExpertDecision | None, np.ndarray | None]:
+    """Translate the expert's certified actions into a DQN action mask."""
+
+    if shield is None:
+        return None, None
+    decision = shield.decide(observation)
+    mask = np.zeros(action_count, dtype=bool)
+    for action in decision.safe_actions:
+        mask[int(action)] = True
+    return decision, mask
+
+
 def train(args: argparse.Namespace) -> tuple[float, float]:
+    if args.expert_pretrain_episodes < 0:
+        raise ValueError("--expert-pretrain-episodes must be non-negative")
+    if args.expert_pretrain_steps < 0:
+        raise ValueError("--expert-pretrain-steps must be non-negative")
+    if not 0.0 <= args.expert_retention_probability <= 1.0:
+        raise ValueError("--expert-retention-probability must be in [0, 1]")
+    if (
+        args.expert_dataset is not None
+        and args.expert_pretrain_episodes > 0
+    ):
+        raise ValueError(
+            "choose either --expert-dataset or --expert-pretrain-episodes"
+        )
     if args.curriculum and args.lesson_curriculum:
         raise ValueError("choose either --curriculum or --lesson-curriculum")
     if (args.curriculum or args.lesson_curriculum) and args.board_file is not None:
@@ -318,6 +356,56 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
     )
     replay = ReplayBuffer(args.replay_size, observation_dim)
     rng = np.random.default_rng(args.seed)
+    demonstrations: DemonstrationDataset | None = None
+    last_imitation_loss = float("nan")
+    if args.expert_dataset is not None:
+        demonstrations = DemonstrationDataset.load(args.expert_dataset)
+        print(
+            f"loaded_expert_dataset={args.expert_dataset} "
+            f"episodes={demonstrations.episode_count}",
+            flush=True,
+        )
+    elif args.expert_pretrain_episodes > 0:
+        print(
+            f"generating_expert_demonstrations="
+            f"{args.expert_pretrain_episodes}",
+            flush=True,
+        )
+        demonstrations = generate_demonstrations(
+            args.expert_pretrain_episodes,
+            seed=args.seed + 3_000_000,
+            pit_probability=args.pit_probability,
+            max_steps=args.max_steps,
+            turn_spam_penalty=args.turn_spam_penalty,
+            revisit_move_reward=args.revisit_move_reward,
+        )
+
+    if demonstrations is not None:
+        demonstrations.add_to_replay(replay)
+
+        # This is the RL analogue of supervised fine-tuning: repeatedly show
+        # an observation and directly train the expert's action to receive the
+        # largest network output. No rewards are needed for these updates.
+        for _ in range(args.expert_pretrain_steps):
+            demo_observations, demo_actions = demonstrations.sample(
+                args.batch_size, rng
+            )
+            last_imitation_loss = agent.learn_from_demonstrations(
+                demo_observations, demo_actions
+            )
+        agent.update_target()
+        accuracy = agent.imitation_accuracy(
+            demonstrations.observations,
+            demonstrations.actions,
+        )
+        print(
+            f"expert_transitions={demonstrations.size} "
+            f"pretrain_steps={args.expert_pretrain_steps} "
+            f"imitation_loss={last_imitation_loss:.4f} "
+            f"training_accuracy={accuracy:.1%}",
+            flush=True,
+        )
+
     recent_returns: deque[float] = deque(maxlen=100)
     recent_successes: deque[float] = deque(maxlen=100)
     global_step = 0
@@ -362,17 +450,15 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
                 )
 
         observation, _ = env.reset(seed=args.seed + episode)
+        shield = NoGuessExpert(size=env.size) if args.safety_shield else None
         episode_return = 0.0
-        demonstration: tuple[int, ...] | None = None
+        demonstration_expert: NoGuessExpert | None = None
         if (
             current_stage is not None
-            and env.fixed_board in SHOOT_REQUIRED_DEMONSTRATIONS
+            and env.fixed_board in SHOOT_REQUIRED_BOARDS
             and rng.random() < current_stage.demonstration_probability
         ):
-            demonstration = tuple(
-                int(action)
-                for action in SHOOT_REQUIRED_DEMONSTRATIONS[env.fixed_board]
-            )
+            demonstration_expert = NoGuessExpert(size=env.size)
         while True:
             # Exploration starts near 100% random and gradually becomes mostly
             # greedy as the Q-value estimates improve.
@@ -385,15 +471,33 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
                     decay_steps=args.exploration_steps,
                 )
             )
-            # A teacher action is still stored as ordinary DQN experience. The
-            # teacher does not alter the loss or reveal the hidden board in the
-            # observation; it merely makes a rare successful trajectory
-            # available in replay memory. Once its path ends, control falls
-            # back to the agent (normally the episode has already succeeded).
-            if demonstration is not None and env.steps < len(demonstration):
-                action = demonstration[env.steps]
+            shield_decision, action_mask = safety_decision_and_mask(
+                shield, observation, env.action_space.n
+            )
+            # A live no-guess teacher supplies one atomic action at a time and
+            # replans from the latest percept memory. Its action is still stored
+            # as ordinary DQN experience; no hidden board data reaches the
+            # observation or loss.
+            if demonstration_expert is not None:
+                demonstration_decision = demonstration_expert.decide(
+                    observation
+                )
+                if demonstration_decision.action is None:
+                    raise RuntimeError(
+                        "expert demonstration found no safe progress action"
+                    )
+                action = int(demonstration_decision.action)
+                if action_mask is not None and not action_mask[action]:
+                    raise RuntimeError(
+                        "expert teachers disagreed about action safety"
+                    )
+                demonstration_expert.record_action(
+                    Action(action), demonstration_decision
+                )
             else:
-                action = agent.act(observation, epsilon)
+                action = agent.act(observation, epsilon, action_mask)
+            if shield is not None and shield_decision is not None:
+                shield.record_action(Action(action), shield_decision)
             next_observation, reward, terminated, truncated, info = env.step(action)
             done = terminated or truncated
 
@@ -407,6 +511,20 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
             # steps. This avoids overfitting each transition immediately.
             if replay.size >= args.learning_starts and global_step % 4 == 0:
                 last_loss = agent.learn(replay.sample(args.batch_size, rng))
+                # Demonstrations live in a separate permanent dataset.
+                # Continued imitation updates prevent rare actions
+                # such as a justified SHOOT from disappearing as replay memory
+                # fills with the agent's newer experience.
+                if (
+                    demonstrations is not None
+                    and rng.random() < args.expert_retention_probability
+                ):
+                    demo_observations, demo_actions = demonstrations.sample(
+                        args.batch_size, rng
+                    )
+                    last_imitation_loss = agent.learn_from_demonstrations(
+                        demo_observations, demo_actions
+                    )
 
             # A fixed target for several updates reduces feedback oscillation.
             if global_step % args.target_update == 0:
@@ -438,6 +556,7 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
                 max_steps=args.max_steps,
                 turn_spam_penalty=args.turn_spam_penalty,
                 revisit_move_reward=args.revisit_move_reward,
+                safety_shield=args.safety_shield,
             )
             print(
                 f"evaluation episode={episode} success={success_rate:.1%} "
@@ -456,6 +575,7 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
         max_steps=args.max_steps,
         turn_spam_penalty=args.turn_spam_penalty,
         revisit_move_reward=args.revisit_move_reward,
+        safety_shield=args.safety_shield,
     )
     print(f"saved={args.output}")
     print(f"final_success={success_rate:.1%} final_mean_return={mean_return:.2f}")
@@ -509,6 +629,47 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--target-update", type=int, default=500)
     result.add_argument("--exploration-steps", type=int, default=100_000)
     result.add_argument("--final-epsilon", type=float, default=0.05)
+    result.add_argument(
+        "--expert-pretrain-episodes",
+        type=int,
+        default=0,
+        help=(
+            "generate this many successful percept-only expert episodes before "
+            "RL; zero keeps ordinary DQN behavior"
+        ),
+    )
+    result.add_argument(
+        "--expert-dataset",
+        type=Path,
+        help=(
+            "load a saved demonstration .npz instead of generating expert "
+            "episodes during training"
+        ),
+    )
+    result.add_argument(
+        "--expert-pretrain-steps",
+        type=int,
+        default=2_000,
+        help="supervised behavior-cloning updates before RL begins",
+    )
+    result.add_argument(
+        "--expert-retention-probability",
+        type=float,
+        default=1.0,
+        help=(
+            "probability of one extra imitation update after each DQN update "
+            "when demonstrations are enabled; 1.0 best preserved rare expert "
+            "skills in the measured runs"
+        ),
+    )
+    result.add_argument(
+        "--safety-shield",
+        action="store_true",
+        help=(
+            "mask forward/shoot actions unless the no-guess expert certifies "
+            "them; turns remain available"
+        ),
+    )
     result.add_argument("--log-every", type=int, default=100)
     result.add_argument("--eval-every", type=int, default=500)
     result.add_argument("--eval-episodes", type=int, default=200)

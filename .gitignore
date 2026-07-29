@@ -132,6 +132,7 @@ venv.bak/
 
 # Reinforcement-learning outputs
 checkpoints/
+datasets/
 
 # Spyder project settings
 .spyderproject

@@ -233,3 +233,72 @@ sequence of deductions and backtracking needed by that distinct board. A next
 experiment should add intermediate inference lessons or use a recurrent model,
 then evaluate on held-out shoot-required layouts rather than only the three
 training examples.
+
+## 2026-07-29: Percept-only expert and behavior cloning
+
+### Method
+
+A new logical expert derives its decisions only from the same 74-value
+observation given to the DQN. It combines percept constraints, enters only
+provably safe squares, replans after every atomic action, minimizes actions over
+`(position, heading)`, and shoots only a uniquely identified Wumpus when safe
+exploration is exhausted.
+
+The expert itself solved all 1,000 common holdout boards with no deaths or
+timeouts, averaging 10.35 actions and requiring at most 31.
+
+Each run generated 500 expert episodes:
+
+- six random quiet-path boards per eight episodes;
+- one rotating lesson board per eight episodes;
+- one `hard1` episode per eight episodes.
+
+This produced approximately 6,300 transitions. The network received 2,000
+cross-entropy behavior-cloning updates, then 5,000 ordinary lesson-curriculum
+episodes. Every DQN update was followed by one expert-label update so uncommon
+expert behavior would not be forgotten. Greedy evaluation used no expert and
+no safety shield.
+
+### Command
+
+```bash
+python -m wumpus_rl.train \
+  --episodes 5000 \
+  --seed SEED \
+  --lesson-curriculum \
+  --expert-pretrain-episodes 500 \
+  --expert-pretrain-steps 2000 \
+  --eval-episodes 500 \
+  --output checkpoints/wumpus_expert_dqn.npz
+```
+
+### Common 1,000-board holdout
+
+| Seed | Success | Death | Timeout | Mean return | Lessons | `hard1` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 7 | 92.8% | 2.5% | 4.7% | 100.06 | 9/9 | 22-step success |
+| 17 | 94.4% | 2.3% | 3.3% | 104.06 | 9/9 | 22-step success |
+| 27 | 92.1% | 3.5% | 4.4% | 97.83 | 9/9 | 22-step success |
+| **Mean** | **93.1%** | **2.8%** | **4.1%** | **100.65** | **9/9** | **success** |
+
+The earlier reward-tuned DQN averaged 77.8% on this holdout, and the
+10,000-episode lesson curriculum averaged 75.2%. The expert-trained model
+therefore improved success by roughly 15 points while using only 5,000 RL
+episodes. It also solved every shooting lesson with exactly one arrow.
+
+### Ablations and interpretation
+
+Behavior cloning alone reached 99.3% training-label accuracy, 87.0% random
+success, and solved every lesson plus `hard1`. It is already a strong policy.
+
+With an imitation update after only 25% of DQN updates, seed 7 fell to 83.8%
+random success and forgot every required-shoot board plus `hard1`. The problem
+was not insufficient expert data; reward-based fine-tuning overwrote rare
+expert decisions. Matching every DQN update with one imitation update raised
+the same seed to 92.8% and restored all fixed-board skills.
+
+Applying the optional logical safety shield to the best seed-17 checkpoint
+raised success from 94.4% to 95.2%, eliminated deaths, and produced 4.8%
+timeouts. A shield can convert an unsafe move into a chance to recover, but it
+is still a strict safety mechanism rather than a substitute for learning a
+progress-making policy.

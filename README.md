@@ -101,11 +101,21 @@ python -m wumpus_rl.train --episodes 10000 --curriculum \
 # Teach navigation, pit avoidance, and required shooting as separate lessons:
 python -m wumpus_rl.train --episodes 10000 --lesson-curriculum \
   --output checkpoints/wumpus_lessons.npz
+
+# Recommended: imitate the logical expert, then fine-tune with DQN:
+python -m wumpus_rl.train \
+  --episodes 5000 \
+  --lesson-curriculum \
+  --expert-pretrain-episodes 500 \
+  --expert-pretrain-steps 2000 \
+  --output checkpoints/wumpus_expert_dqn.npz
 ```
 
 The first equal-budget curriculum experiment was worse than vanilla training.
 The newer lesson curriculum learns all three required-shoot boards in tested
-seeds, although results still vary on the pit lessons and unseen boards. See
+seeds, although results still vary on the pit lessons and unseen boards. Adding
+expert behavior cloning raised three-seed mean success to 93.1% and solved
+every lesson plus `hard1`. See
 [`EXPERIMENTS.md`](EXPERIMENTS.md) for the measured results and interpretation.
 
 Training writes `checkpoints/wumpus_dqn.npz`. Watch one greedy episode with:
@@ -115,6 +125,12 @@ python -m wumpus_rl.play checkpoints/wumpus_dqn.npz --seed 42
 ```
 
 For a fixed-board checkpoint, pass the same `--board-file` to `play`.
+
+Run the common random holdout plus all lesson and `hard1` checks with:
+
+```bash
+python -m wumpus_rl.benchmark checkpoints/wumpus_expert_dqn.npz
+```
 
 The useful metric is evaluation success rate on unseen random boards, not
 training reward. Compare it against a random policy and the existing logical
@@ -157,13 +173,61 @@ one skill at a time:
 | Pit lessons | Pits beside a certifiable route | Treat breeze as useful danger information |
 | Required shoot | A pit wall with one Wumpus gate | Locate the gate by stench, shoot, and cross |
 
-The required-shoot set also contains worked action sequences. Some training
-episodes follow these demonstrations and store the resulting transitions in
-the ordinary replay buffer. This is needed because randomly discovering the
-entire shoot, cross, collect, and return sequence is extremely unlikely.
-Evaluation is still greedy and unguided: the teacher is never available when
-success rates are measured.
+The required-shoot set also contains readable reference solutions. During
+training, live demonstrations now come from the percept-only expert described
+below, which replans after every observation instead of blindly replaying a
+script. This is needed because randomly discovering the entire shoot, cross,
+collect, and return sequence is extremely unlikely. Evaluation is still greedy
+and unguided: the teacher is never available when success rates are measured.
 
 The final rehearsal stage uses three unseen random boards for every lesson
 board. This favors generalization while periodically reminding the replay
 buffer about rare shooting behavior.
+
+### Logical expert and behavior cloning
+
+[`wumpus_rl/expert.py`](wumpus_rl/expert.py) implements a conservative expert
+that sees exactly the same observation as the DQN. It never reads hidden pit,
+Wumpus, or gold locations. It:
+
+- combines breeze, stench, and glitter constraints across visited squares;
+- enters only squares proven safe under every remaining possibility;
+- replans after each atomic action;
+- minimizes primitive turns and forward actions using `(position, heading)`;
+- shoots only a uniquely identified Wumpus when no safe frontier remains;
+- reports `no safe progress` instead of guessing.
+
+Generate a reusable demonstration dataset with:
+
+```bash
+python -m wumpus_rl.demonstrations \
+  --episodes 500 \
+  --output datasets/wumpus_expert.npz
+```
+
+Each row stores the observation, preferred expert action, reward, next
+observation, terminal flag, and all actions certified safe.
+
+Reuse that exact dataset during training with:
+
+```bash
+python -m wumpus_rl.train \
+  --episodes 5000 \
+  --lesson-curriculum \
+  --expert-dataset datasets/wumpus_expert.npz \
+  --output checkpoints/wumpus_expert_dqn.npz
+```
+
+When `--expert-pretrain-episodes` is nonzero, training first uses supervised
+behavior cloning: the network is directly trained to rank the expert action
+highest. Demonstrations then seed replay memory. By default, every later DQN
+update is followed by one imitation update; weaker retention caused DQN to
+forget rare shooting and `hard1` behavior.
+
+`--safety-shield` can additionally mask uncertified forward moves and shots
+during training, evaluation, or `play`. It guarantees the policy will not
+deliberately enter an unverified square, but it can convert a potential death
+into a timeout if the network keeps choosing turns. On the best measured model,
+the shield raised success from 94.4% to 95.2% while eliminating deaths. The
+main comparison table in [`EXPERIMENTS.md`](EXPERIMENTS.md) remains unshielded
+so it measures what each network learned by itself.

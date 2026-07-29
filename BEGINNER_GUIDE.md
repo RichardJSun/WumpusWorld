@@ -256,3 +256,34 @@ transitions enter the same replay buffer. This resembles a teacher showing a
 worked example; it does not change the DQN target calculation. During
 evaluation the teacher is removed, so a successful greedy episode demonstrates
 that the network retained the behavior.
+
+## 10. Behavior cloning: supervised learning before RL
+
+The improved pipeline uses [`wumpus_rl/expert.py`](wumpus_rl/expert.py) to
+generate worked solutions without looking at the hidden board. For every
+observation, the dataset contains the expert's preferred next action:
+
+```text
+observation → expert action
+```
+
+Behavior cloning trains this exactly like a small classification problem. The
+four network outputs temporarily act as scores, and cross-entropy asks the
+expert action's score to be largest. This is similar to supervised fine-tuning
+for a language model.
+
+Afterward, DQN returns to its normal reward-based target. We continue mixing in
+expert-label updates because ordinary DQN updates can otherwise overwrite rare
+skills. In the measured run, using one imitation update after every DQN update
+preserved shooting and `hard1`; using one after only 25% of DQN updates did not.
+
+The roles are different:
+
+```text
+Behavior cloning: "copy this known-good action"
+DQN:              "adjust actions using experienced future reward"
+Safety shield:    "never allow an action not logically certified"
+```
+
+The neural policy is evaluated without the expert or safety shield unless a
+command explicitly includes `--safety-shield`.

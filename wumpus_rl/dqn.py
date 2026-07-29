@@ -177,6 +177,54 @@ class MLP:
         gradients["b1"] = dz1.sum(axis=0)
         return float(loss), gradients
 
+    def imitation_gradients(
+        self,
+        observations: np.ndarray,
+        expert_actions: np.ndarray,
+    ) -> tuple[float, dict[str, np.ndarray]]:
+        """Train the four outputs to imitate an expert action.
+
+        During this supervised pretraining phase, the Q-value outputs are used
+        like classification scores ("logits"). Softmax turns them into relative
+        probabilities only for calculating cross-entropy loss. DQN fine-tuning
+        later restores their usual future-reward interpretation.
+        """
+
+        z1 = observations @ self.params["w1"] + self.params["b1"]
+        h1 = np.maximum(z1, 0.0)
+        z2 = h1 @ self.params["w2"] + self.params["b2"]
+        h2 = np.maximum(z2, 0.0)
+        scores = h2 @ self.params["w3"] + self.params["b3"]
+
+        # Subtracting each row's maximum leaves softmax unchanged and prevents
+        # exp(large number) from overflowing.
+        shifted = scores - scores.max(axis=1, keepdims=True)
+        probabilities = np.exp(shifted)
+        probabilities /= probabilities.sum(axis=1, keepdims=True)
+        chosen_probabilities = probabilities[
+            np.arange(len(expert_actions)), expert_actions
+        ]
+        loss = -np.log(chosen_probabilities + 1e-8).mean()
+
+        # Cross-entropy's score gradient has a pleasantly simple form:
+        # predicted probabilities minus the one-hot expert answer.
+        dq = probabilities
+        dq[np.arange(len(expert_actions)), expert_actions] -= 1.0
+        dq /= len(expert_actions)
+
+        gradients: dict[str, np.ndarray] = {}
+        gradients["w3"] = h2.T @ dq
+        gradients["b3"] = dq.sum(axis=0)
+        dh2 = dq @ self.params["w3"].T
+        dz2 = dh2 * (z2 > 0.0)
+        gradients["w2"] = h1.T @ dz2
+        gradients["b2"] = dz2.sum(axis=0)
+        dh1 = dz2 @ self.params["w2"].T
+        dz1 = dh1 * (z1 > 0.0)
+        gradients["w1"] = observations.T @ dz1
+        gradients["b1"] = dz1.sum(axis=0)
+        return float(loss), gradients
+
     def copy_from(self, other: "MLP") -> None:
         """Copy weights without making both networks share the same arrays."""
 
@@ -258,16 +306,39 @@ class DQNAgent:
         self.target.copy_from(self.online)
         self.optimizer = Adam(self.online.params, learning_rate)
 
-    def act(self, observation: np.ndarray, epsilon: float = 0.0) -> int:
+    def act(
+        self,
+        observation: np.ndarray,
+        epsilon: float = 0.0,
+        action_mask: np.ndarray | None = None,
+    ) -> int:
         """Choose an action with epsilon-greedy exploration.
 
         With probability epsilon, try a random action. Otherwise choose the
-        action with the largest predicted Q-value.
+        action with the largest predicted Q-value. An optional boolean mask can
+        exclude actions that a logical safety shield has not certified.
         """
 
+        if action_mask is None:
+            allowed = np.arange(self.action_dim)
+        else:
+            if action_mask.shape != (self.action_dim,):
+                raise ValueError(
+                    f"expected action mask shape {(self.action_dim,)}, "
+                    f"got {action_mask.shape}"
+                )
+            allowed = np.flatnonzero(action_mask)
+            if len(allowed) == 0:
+                raise ValueError("action mask must allow at least one action")
+
         if self.rng.random() < epsilon:
-            return int(self.rng.integers(self.action_dim))
-        return int(np.argmax(self.online.predict(observation[None, :])[0]))
+            return int(self.rng.choice(allowed))
+
+        q_values = self.online.predict(observation[None, :])[0]
+        if action_mask is not None:
+            q_values = q_values.copy()
+            q_values[~action_mask.astype(bool)] = -np.inf
+        return int(np.argmax(q_values))
 
     def learn(
         self,
@@ -298,6 +369,29 @@ class DQNAgent:
         loss, gradients = self.online.gradients(observations, actions, targets)
         self.optimizer.step(gradients)
         return loss
+
+    def learn_from_demonstrations(
+        self,
+        observations: np.ndarray,
+        expert_actions: np.ndarray,
+    ) -> float:
+        """Apply one supervised behavior-cloning update."""
+
+        loss, gradients = self.online.imitation_gradients(
+            observations, expert_actions
+        )
+        self.optimizer.step(gradients)
+        return loss
+
+    def imitation_accuracy(
+        self,
+        observations: np.ndarray,
+        expert_actions: np.ndarray,
+    ) -> float:
+        """Fraction of expert labels selected by the greedy network."""
+
+        predictions = self.online.predict(observations).argmax(axis=1)
+        return float(np.mean(predictions == expert_actions))
 
     def update_target(self) -> None:
         """Periodically synchronize the stable target with learned weights."""

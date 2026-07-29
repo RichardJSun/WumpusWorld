@@ -1,10 +1,17 @@
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from gymnasium.utils.env_checker import check_env
 
+from wumpus_rl.demonstrations import (
+    DemonstrationDataset,
+    generate_demonstrations,
+)
+from wumpus_rl.dqn import DQNAgent
 from wumpus_rl.env import Action, WumpusWorldEnv
+from wumpus_rl.expert import NoGuessExpert
 from wumpus_rl.scenarios import (
     ALL_LESSON_BOARDS,
     EMPTY_GOLD_BOARDS,
@@ -360,6 +367,140 @@ class CurriculumTest(unittest.TestCase):
         self.assertIsNone(random_env.fixed_board)
         self.assertIsNone(second_random_env.fixed_board)
         self.assertIsNotNone(lesson_env.fixed_board)
+
+
+class NoGuessExpertTest(unittest.TestCase):
+    def run_expert(
+        self,
+        *,
+        board: tuple[str, ...] | None = None,
+        seed: int = 1,
+    ) -> tuple[WumpusWorldEnv, list[Action], bool]:
+        env = WumpusWorldEnv(board=board, pit_probability=0.15)
+        observation, _ = env.reset(seed=seed)
+        expert = NoGuessExpert()
+        actions: list[Action] = []
+
+        while True:
+            decision = expert.decide(observation)
+            self.assertIsNotNone(decision.action, decision.reason)
+            action = decision.action
+            assert action is not None
+
+            if action is Action.FORWARD:
+                target = env._forward_position()
+                self.assertNotIn(target, env.pits)
+                self.assertFalse(env.wumpus_alive and target == env.wumpus)
+            elif action is Action.SHOOT:
+                self.assertTrue(env.wumpus_alive)
+                self.assertEqual(env._forward_position(), env.wumpus)
+
+            actions.append(action)
+            expert.record_action(action, decision)
+            observation, _, terminated, truncated, info = env.step(action)
+            if terminated or truncated:
+                return env, actions, bool(info["is_success"])
+
+    def test_expert_safely_solves_random_boards(self) -> None:
+        for seed in range(250):
+            with self.subTest(seed=seed):
+                _, _, success = self.run_expert(seed=seed)
+                self.assertTrue(success)
+
+    def test_expert_solves_every_lesson_without_unnecessary_shots(self) -> None:
+        for board in ALL_LESSON_BOARDS:
+            with self.subTest(board=board):
+                _, actions, success = self.run_expert(board=board)
+                self.assertTrue(success)
+                if board in SHOOT_REQUIRED_BOARDS:
+                    self.assertEqual(actions.count(Action.SHOOT), 1)
+                else:
+                    self.assertNotIn(Action.SHOOT, actions)
+
+    def test_expert_solves_original_hard1(self) -> None:
+        board = (
+            "PPGE",
+            "PPEE",
+            "EPEE",
+            "HEWE",
+        )
+        env, actions, success = self.run_expert(board=board)
+
+        self.assertTrue(success)
+        self.assertEqual(actions.count(Action.SHOOT), 1)
+        self.assertEqual(env.steps, 22)
+
+    def test_expert_reports_when_no_safe_progress_is_provable(self) -> None:
+        env = WumpusWorldEnv(board=EMPTY_GOLD_BOARDS[0])
+        observation, _ = env.reset(seed=1)
+        home_x, home_y = env.start
+        cells = env.size * env.size
+        observation[1 * cells + home_y * env.size + home_x] = 1.0
+        observation[2 * cells + home_y * env.size + home_x] = 1.0
+
+        decision = NoGuessExpert().decide(observation)
+
+        self.assertIsNone(decision.action)
+        self.assertEqual(decision.reason, "no provably safe progress action")
+
+
+class DemonstrationLearningTest(unittest.TestCase):
+    def test_generated_demonstrations_are_successful_safe_transitions(self) -> None:
+        dataset = generate_demonstrations(16, seed=123)
+
+        self.assertEqual(dataset.episode_count, 16)
+        self.assertGreater(dataset.size, 16)
+        self.assertEqual(dataset.observations.shape[1], 74)
+        self.assertEqual(dataset.safe_action_masks.shape, (dataset.size, 4))
+        chosen_are_safe = dataset.safe_action_masks[
+            np.arange(dataset.size), dataset.actions
+        ]
+        np.testing.assert_array_equal(chosen_are_safe, np.ones(dataset.size))
+        self.assertEqual(int(dataset.dones.sum()), 16)
+
+    def test_demonstration_dataset_round_trip(self) -> None:
+        original = generate_demonstrations(8, seed=321)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "expert.npz"
+            original.save(path)
+            loaded = DemonstrationDataset.load(path)
+
+        self.assertEqual(loaded.episode_count, original.episode_count)
+        np.testing.assert_array_equal(loaded.observations, original.observations)
+        np.testing.assert_array_equal(loaded.actions, original.actions)
+        np.testing.assert_array_equal(
+            loaded.safe_action_masks, original.safe_action_masks
+        )
+
+    def test_behavior_cloning_learns_expert_action_labels(self) -> None:
+        dataset = generate_demonstrations(32, seed=456)
+        agent = DQNAgent(74, 4, seed=456)
+        rng = np.random.default_rng(456)
+        initial_accuracy = agent.imitation_accuracy(
+            dataset.observations, dataset.actions
+        )
+
+        for _ in range(600):
+            observations, actions = dataset.sample(64, rng)
+            agent.learn_from_demonstrations(observations, actions)
+
+        final_accuracy = agent.imitation_accuracy(
+            dataset.observations, dataset.actions
+        )
+        self.assertGreater(final_accuracy, 0.90)
+        self.assertGreater(final_accuracy, initial_accuracy + 0.50)
+
+    def test_dqn_action_mask_applies_to_exploration_and_greedy_actions(self) -> None:
+        agent = DQNAgent(74, 4, seed=1)
+        observation = np.zeros(74, dtype=np.float32)
+        only_forward = np.asarray([False, False, True, False])
+
+        self.assertEqual(agent.act(observation, action_mask=only_forward), 2)
+        for _ in range(20):
+            self.assertEqual(
+                agent.act(observation, epsilon=1.0, action_mask=only_forward),
+                2,
+            )
 
 
 if __name__ == "__main__":
