@@ -1,0 +1,235 @@
+# Reinforcement-learning experiments
+
+This file records comparable experiments, including negative results. A
+curriculum should not be assumed to help merely because its stages sound
+reasonable.
+
+## 2026-07-28: Vanilla DQN versus staged curriculum
+
+### Question
+
+Does progressing from easy boards to the full environment improve greedy
+success on unseen full-difficulty boards?
+
+### Controlled setup
+
+Both variants used:
+
+- 5,000 total training episodes;
+- the same DQN architecture and hyperparameters;
+- seeds 7, 17, and 27;
+- 500 unseen evaluation episodes per seed;
+- full-difficulty evaluation with 15% pit probability;
+- boards guaranteed to contain a no-guess quiet path from home to gold;
+- greedy evaluation (`epsilon = 0`).
+
+The curriculum divided the same 5,000-episode budget into:
+
+| Stage | Episodes | Training distribution |
+|---|---:|---|
+| Fixed board | 500 | One board |
+| No pits | 1,000 | Random boards, 0% pits |
+| Low pits | 1,000 | Random boards, 5% pits |
+| Full difficulty | 2,500 | Random boards, 15% pits |
+
+Exploration was restarted and decayed within each stage. Network weights and
+replay memory were retained across stage transitions.
+
+### Commands
+
+Vanilla:
+
+```bash
+python -m wumpus_rl.train \
+  --episodes 5000 \
+  --seed SEED \
+  --eval-episodes 500
+```
+
+Curriculum:
+
+```bash
+python -m wumpus_rl.train \
+  --episodes 5000 \
+  --seed SEED \
+  --curriculum \
+  --eval-episodes 500
+```
+
+### Results
+
+| Seed | Vanilla success | Curriculum success | Vanilla mean return | Curriculum mean return |
+|---:|---:|---:|---:|---:|
+| 7 | 68.0% | 46.4% | 46.23 | 1.87 |
+| 17 | 63.0% | 44.4% | 37.54 | -3.15 |
+| 27 | 61.4% | 34.6% | 34.93 | -25.71 |
+| **Mean** | **64.1%** | **41.8%** | **39.57** | **-9.00** |
+
+The curriculum reduced mean success by about 22.3 percentage points. It did not
+improve this DQN under an equal episode budget.
+
+An earlier version of the generator guaranteed only that a physical safe path
+existed; it could still present percepts that forced the agent to guess. On that
+older distribution, vanilla and curriculum success averaged 19.0% and 10.9%,
+respectively. Those figures are not directly comparable to the current
+environment, but the large increase after removing forced guesses confirms that
+epistemic solvability matters to learnability.
+
+### Interpretation
+
+The easier stages appear to cause negative transfer:
+
+- no-pit boards reward movement policies that are unsafe after pits appear;
+- only half of the curriculum budget uses the actual target distribution;
+- exploratory actions sometimes rescued training episodes, but the final
+  greedy policy was substantially weaker;
+- replay and network weights retain lessons from distributions that no longer
+  match evaluation.
+
+This result does not show that every curriculum must fail. It shows that this
+particular abrupt, staged curriculum is worse than training directly on the
+target distribution.
+
+Reasonable follow-up experiments include:
+
+1. mix easy and full-difficulty boards instead of replacing one distribution
+   with another;
+2. shorten the easy stages and devote more of the budget to full difficulty;
+3. compare Double DQN with the same data to reduce Q-value overestimation;
+4. report confidence intervals over more training seeds.
+
+## 2026-07-28: Consecutive-turn penalty
+
+### Question
+
+Can an extra penalty after two consecutive turns reduce deterministic spinning
+without unnecessarily punishing a normal 90° or 180° direction change?
+
+The turn streak was added to the observation. Turns one and two retain the
+normal `-1` action cost. Every later turn receives an additional penalty until
+the agent successfully moves. Bumping into a wall does not clear the streak.
+
+Three penalty strengths were initially checked on seed 7. An extra `-1`
+performed better than `-2` and `-3`, so `-1` was evaluated across all three
+seeds.
+
+### Common 1,000-board holdout
+
+| Seed | No extra penalty success | `-1` penalty success | `-1` death | `-1` timeout | `-1` turn actions |
+|---:|---:|---:|---:|---:|---:|
+| 7 | 69.5% | 79.3% | 9.5% | 11.2% | 44.8% |
+| 17 | 63.9% | 78.2% | 15.1% | 6.7% | 43.9% |
+| 27 | 62.6% | 68.5% | 15.7% | 15.8% | 54.1% |
+| **Mean** | **65.3%** | **75.3%** | **13.4%** | **11.2%** | **47.6%** |
+
+Before the penalty, about 84.7% of actions were turns and 30.4% of episodes
+timed out. The `-1` penalty reduced both sharply and improved average success by
+10 percentage points.
+
+Deaths increased from about 4.2% to 13.4%, so the reward introduces a real
+tradeoff: the policy is less indecisive but more willing to move. A logical
+safety mask would be needed if unsafe forward moves must be prohibited rather
+than merely discouraged.
+
+## 2026-07-28: Two-phase exploration and return reward
+
+The first-safe-visit bonus originally remained active after collecting gold.
+It is now limited to pre-gold exploration. After gold:
+
+- new squares receive no exploration bonus;
+- killing the Wumpus receives no bonus;
+- every action continues to cost at least `-1`;
+- returning home adds `+100`.
+
+Therefore, among successful safe policies, the fewest-action return has the
+highest total and discounted reward.
+
+With the `-1` turn-spam penalty and three 5,000-episode seeds, the revised
+reward averaged 76.9% success on the common 1,000-board holdout, compared with
+75.3% before the reward revision. Mean return increased from 62.3 to 65.1.
+
+Successful episodes averaged 3.61 post-gold actions versus 3.46 previously, so
+this small run did not demonstrate a measurable speed improvement. The reward
+objective is now correct, but DQN training variance still affects the learned
+route.
+
+## 2026-07-28: Safe-square revisit reward
+
+Backtracking through a known-safe square is necessary on boards such as
+`hard1`. Three non-positive rewards were compared; positive revisit rewards are
+rejected because they would permit reward farming.
+
+### Common 1,000-board holdout
+
+| Revisit reward | Success | Death | Timeout | Mean return | Successful steps |
+|---:|---:|---:|---:|---:|---:|
+| -1.0 | 76.9% | 6.2% | 16.9% | 65.10 | 9.99 |
+| -0.5 | 75.9% | 16.6% | 7.5% | 65.00 | 9.33 |
+| **0.0** | **77.8%** | **13.2%** | **9.1%** | **72.59** | **9.34** |
+
+Zero is now the default. It improved mean success by 0.9 percentage points and
+reduced timeouts by 7.8 points relative to `-1`. Deaths increased by 7 points,
+again showing that reducing hesitation does not itself guarantee safe action
+selection.
+
+On focused `hard1` training, none of the variants learned a greedy solution in
+5,000 episodes. Revisit cost was therefore not its primary bottleneck: the
+agent received almost no successful experience containing the required
+Wumpus-identification, shoot, and crossing sequence. Future training needs
+certified shoot-required boards or demonstrations.
+
+## 2026-07-28: Concept lessons and required-shoot demonstrations
+
+### Dataset
+
+The lesson curriculum uses three boards in each category:
+
+| Stage | Share of 10,000 episodes | Purpose |
+|---|---:|---|
+| Empty + gold | 10% | Navigation, gold, and return |
+| Pit lessons | 20% | Safe movement around pits |
+| Required shoot | 30% | Cross a pit wall through a Wumpus gate |
+| Mixed rehearsal | 40% | Three random boards per lesson board |
+
+All nine boards pass the no-guess checker. Empty and pit boards intentionally
+contain no Wumpus. Each required-shoot board has a full pit wall, with the
+Wumpus as its only traversable cell, so no solution can avoid shooting.
+
+Half of the required-shoot training episodes use a complete teacher
+trajectory. Ten percent of eligible shoot-board episodes during mixed
+rehearsal do the same. The teacher action is stored as normal replay experience;
+the observation still excludes the hidden board and the Bellman update is
+unchanged. Greedy evaluation never uses teacher actions.
+
+### Command
+
+```bash
+python -m wumpus_rl.train \
+  --episodes 10000 \
+  --seed SEED \
+  --lesson-curriculum \
+  --eval-episodes 500 \
+  --output checkpoints/wumpus_lessons.npz
+```
+
+### Common 1,000-random-board holdout and lesson checks
+
+| Seed | Random success | Death | Timeout | Empty | Pits | Required shoot |
+|---:|---:|---:|---:|---:|---:|---:|
+| 7 | 70.3% | 4.2% | 25.5% | 3/3 | 3/3 | 3/3 |
+| 17 | 80.0% | 7.6% | 12.4% | 2/3 | 1/3 | 3/3 |
+| **Mean** | **75.2%** | **5.9%** | **19.0%** | **2.5/3** | **2/3** | **3/3** |
+
+Both greedy policies learned to shoot exactly once and solve every
+required-shoot lesson. That is the main success of this curriculum. Seed 7
+retained every individual lesson, while seed 17 generalized better to random
+boards but forgot some empty and pit layouts. The difference is a useful
+warning that two seeds are enough for a smoke test, not a statistically strong
+claim.
+
+Neither policy solved `hard1`; both timed out after shooting. The lesson set
+therefore teaches the shoot-and-cross behavior, but does not yet teach the full
+sequence of deductions and backtracking needed by that distinct board. A next
+experiment should add intermediate inference lessons or use a recurrent model,
+then evaluate on held-out shoot-required layouts rather than only the three
+training examples.

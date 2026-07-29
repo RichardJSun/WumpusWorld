@@ -1,0 +1,258 @@
+# Wumpus RL: A Beginner’s Guide
+
+You do not need matrix algebra to understand the main idea of this project.
+There are several layers, and it is much easier to learn them one at a time.
+
+## The recommended learning order
+
+1. Understand one turn of the Wumpus game.
+2. Understand rewards and episodes.
+3. Understand a Q-value as an ordinary score.
+4. Understand how DQN improves one score.
+5. Only then look inside the neural network.
+6. Treat backpropagation and Adam as optional until the earlier ideas feel
+   comfortable.
+
+Run the accompanying walkthrough with:
+
+```bash
+source .venv/bin/activate
+python -m wumpus_rl.learning_demo
+```
+
+Press Enter after each section. Use `--no-pause` to print the complete lesson
+without stopping.
+
+Afterward, run the tiny tabular learner:
+
+```bash
+python -m wumpus_rl.tabular_demo
+```
+
+It learns a fixed 3×3 Wumpus board using a dictionary of action scores. There
+are no neural-network layers, matrices, replay buffer, target network, or
+backpropagation.
+
+## 1. One turn of the game
+
+Every reinforcement-learning interaction has the same loop:
+
+```text
+agent sees observation
+        ↓
+agent chooses action
+        ↓
+environment changes
+        ↓
+agent receives reward and next observation
+        ↓
+repeat
+```
+
+For Wumpus World:
+
+- **Observation:** everything the agent currently knows, such as its position,
+  heading, inventory, and remembered signals.
+- **Action:** turn left, turn right, move forward, or shoot.
+- **Reward:** a number indicating whether the result was useful.
+- **Episode:** one complete attempt, ending in success, death, or timeout.
+
+The environment is implemented in
+[`wumpus_rl/env.py`](wumpus_rl/env.py). You can understand the game without
+reading any neural-network code.
+
+Every random board contains at least one **quiet path** from home to gold. A
+quiet square has no breeze and no stench, which proves that all of its
+neighbors are safe. Fixed lesson boards may instead require a longer chain of
+safe deductions, including locating and shooting one Wumpus. The agent is not
+shown either solution.
+
+## 2. A Q-value is just a score
+
+Imagine the agent is considering four actions:
+
+| Action | Current estimated Q-value |
+|---|---:|
+| Turn left | 2 |
+| Turn right | 1 |
+| Forward | 8 |
+| Shoot | -4 |
+
+Higher is better. If the agent is not deliberately exploring, it chooses
+`Forward`.
+
+A Q-value is more than the immediate reward. It estimates the total reward the
+agent can collect now and later after making that choice.
+
+At first, the Q-values are essentially guesses. Training makes the guesses
+better.
+
+## 3. Improving one guess
+
+Suppose:
+
+- the network predicted that `Forward` was worth `5`;
+- moving forward gave an immediate reward of `-1`;
+- the best action in the next state is currently estimated to be worth `10`;
+- `gamma`, the future-reward discount, is `0.99`.
+
+DQN constructs this training target:
+
+```text
+target = immediate reward + gamma × best next score
+target = -1               + 0.99  × 10
+target = 8.9
+```
+
+The old prediction was `5`, but the new evidence suggests it should be closer
+to `8.9`. Training adjusts the neural network slightly in that direction.
+
+If the action ended the episode, there is no next action:
+
+```text
+target = immediate reward
+```
+
+This target calculation is the conceptual heart of DQN. It appears in
+`DQNAgent.learn` in [`wumpus_rl/dqn.py`](wumpus_rl/dqn.py).
+
+## 4. Why use a neural network?
+
+The simplest Q-learning agent could use a lookup table:
+
+```text
+(state, action) -> remembered score
+```
+
+But this Wumpus observation has 74 values. There are far too many possible
+combinations to give every combination its own table row.
+
+A neural network acts like a flexible score calculator:
+
+```text
+observation -> neural network -> four action scores
+```
+
+It can learn that observations with similar useful features should receive
+similar scores, even if it has not seen that exact observation before.
+
+The tabular demo makes the difference concrete:
+
+```text
+Q-table: observation -> look up four stored scores
+DQN:     observation -> calculate four scores with a neural network
+```
+
+A table is easier to understand and can exactly remember a small finite
+problem. It cannot naturally make a useful prediction for a never-before-seen
+observation. A neural network is harder to train but can share learned patterns
+across similar observations.
+
+## 5. A neuron without matrix algebra
+
+One neuron performs a calculation like this:
+
+```text
+output = input1 × weight1
+       + input2 × weight2
+       + input3 × weight3
+       + bias
+```
+
+The weights describe how strongly each input affects that neuron. Training
+changes the weights.
+
+`ReLU` is then applied:
+
+```text
+ReLU(number) = number if number is positive
+               0      if number is negative
+```
+
+Matrix multiplication performs the same multiply-and-add calculation for many
+inputs, neurons, and examples at once. It is compact and fast, but it is not a
+different idea.
+
+## 6. Reading the array shapes
+
+The main forward-pass line is:
+
+```python
+h1 = np.maximum(observations @ w1 + b1, 0.0)
+```
+
+Read it in words first:
+
+```text
+combine every observation input with every first-layer neuron
+add each neuron’s bias
+replace negative results with zero
+```
+
+During training the shapes are:
+
+| Name | Shape | Meaning |
+|---|---:|---|
+| `observations` | 64 × 74 | 64 experiences, each containing 74 values |
+| `w1` | 74 × 128 | Connection strengths from 74 inputs to 128 neurons |
+| `h1` | 64 × 128 | Result for 64 experiences and 128 neurons |
+
+The inner `74` values match, so every observation input has one connection to
+every neuron. You do not need to calculate this by hand.
+
+## 7. What to read and what to skip
+
+First pass:
+
+1. Read `WumpusWorldEnv.step` in `env.py`.
+2. Read `DQNAgent.act` in `dqn.py`.
+3. Read `DQNAgent.learn` in `dqn.py`.
+4. Read the main loop in `train.py`.
+
+Skip these initially:
+
+- `MLP.gradients`
+- most of `Adam.step`
+- the matrix-shape details inside the replay buffer
+
+Those sections explain how the network changes its numbers, but they are not
+required to understand what DQN is trying to learn.
+
+## 8. Small experiments
+
+Good first experiments are:
+
+1. Change one reward in `env.py` and watch the learned behavior.
+2. Change `final_epsilon` to see what happens with more or less exploration.
+3. Train on `test.txt`, then play the saved checkpoint.
+4. Print the four Q-values before each action and compare them.
+5. Replace the neural network temporarily with four fixed scores.
+
+The goal is not to learn all the mathematics before touching the project. The
+goal is to connect each new concept to behavior you can observe.
+
+## 9. What a “training dataset” means in RL
+
+Supervised learning often starts with a fixed table of inputs and correct
+answers. Reinforcement learning usually creates its data by playing:
+
+```text
+(observation, action, reward, next observation, episode ended?)
+```
+
+Each row is called a **transition**. The replay buffer is the changing training
+dataset made from those transitions.
+
+The lesson curriculum controls which worlds create that data:
+
+1. empty boards teach the basic gold-and-return loop;
+2. pit boards add breeze signals and dangerous moves;
+3. wall boards make shooting the Wumpus mandatory;
+4. mixed rehearsal combines lessons with unseen random boards.
+
+The shooting sequence is so rare that some training episodes use a worked
+solution from [`wumpus_rl/scenarios.py`](wumpus_rl/scenarios.py). Those
+transitions enter the same replay buffer. This resembles a teacher showing a
+worked example; it does not change the DQN target calculation. During
+evaluation the teacher is removed, so a successful greedy episode demonstrates
+that the network retained the behavior.
