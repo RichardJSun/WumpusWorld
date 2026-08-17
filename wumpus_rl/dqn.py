@@ -181,14 +181,35 @@ class MLP:
         self,
         observations: np.ndarray,
         expert_actions: np.ndarray,
+        safe_action_masks: np.ndarray,
+        unsafe_action_weight: float = 1.0,
     ) -> tuple[float, dict[str, np.ndarray]]:
-        """Train the four outputs to imitate an expert action.
+        """Prefer the expert action and strongly avoid uncertified actions.
 
         During this supervised pretraining phase, the Q-value outputs are used
         like classification scores ("logits"). Softmax turns them into relative
         probabilities only for calculating cross-entropy loss. DQN fine-tuning
         later restores their usual future-reward interpretation.
+
+        The loss has two levels:
+
+        1. ordinary cross-entropy makes the progress-making expert action best;
+        2. safe-mass loss gives every certified action an advantage over unsafe
+           actions, so an alternate safe turn is less wrong than stepping into
+           a possible pit.
         """
+
+        expected_mask_shape = (
+            len(expert_actions),
+            self.params["b3"].size,
+        )
+        if safe_action_masks.shape != expected_mask_shape:
+            raise ValueError("safe action masks do not match the training batch")
+        if unsafe_action_weight < 0.0:
+            raise ValueError("unsafe_action_weight must be non-negative")
+        rows = np.arange(len(expert_actions))
+        if not np.all(safe_action_masks[rows, expert_actions] > 0.5):
+            raise ValueError("every expert action must also be marked safe")
 
         z1 = observations @ self.params["w1"] + self.params["b1"]
         h1 = np.maximum(z1, 0.0)
@@ -201,15 +222,26 @@ class MLP:
         shifted = scores - scores.max(axis=1, keepdims=True)
         probabilities = np.exp(shifted)
         probabilities /= probabilities.sum(axis=1, keepdims=True)
-        chosen_probabilities = probabilities[
-            np.arange(len(expert_actions)), expert_actions
-        ]
-        loss = -np.log(chosen_probabilities + 1e-8).mean()
+        chosen_probabilities = probabilities[rows, expert_actions]
+        preferred_loss = -np.log(chosen_probabilities + 1e-8).mean()
+
+        safe_scores = probabilities * safe_action_masks
+        safe_probability = safe_scores.sum(axis=1)
+        safe_loss = -np.log(safe_probability + 1e-8).mean()
+        loss = preferred_loss + unsafe_action_weight * safe_loss
+
+        # Distribution over only certified actions. The gradient of
+        # -log(total safe probability) is full_softmax - safe_softmax.
+        safe_distribution = safe_scores / np.maximum(
+            safe_probability[:, None],
+            1e-8,
+        )
 
         # Cross-entropy's score gradient has a pleasantly simple form:
         # predicted probabilities minus the one-hot expert answer.
-        dq = probabilities
-        dq[np.arange(len(expert_actions)), expert_actions] -= 1.0
+        dq = probabilities.copy()
+        dq[rows, expert_actions] -= 1.0
+        dq += unsafe_action_weight * (probabilities - safe_distribution)
         dq /= len(expert_actions)
 
         gradients: dict[str, np.ndarray] = {}
@@ -374,11 +406,16 @@ class DQNAgent:
         self,
         observations: np.ndarray,
         expert_actions: np.ndarray,
+        safe_action_masks: np.ndarray,
+        unsafe_action_weight: float = 1.0,
     ) -> float:
         """Apply one supervised behavior-cloning update."""
 
         loss, gradients = self.online.imitation_gradients(
-            observations, expert_actions
+            observations,
+            expert_actions,
+            safe_action_masks,
+            unsafe_action_weight,
         )
         self.optimizer.step(gradients)
         return loss
@@ -392,6 +429,21 @@ class DQNAgent:
 
         predictions = self.online.predict(observations).argmax(axis=1)
         return float(np.mean(predictions == expert_actions))
+
+    def safe_action_accuracy(
+        self,
+        observations: np.ndarray,
+        safe_action_masks: np.ndarray,
+    ) -> float:
+        """Fraction of greedy predictions certified by the expert."""
+
+        predictions = self.online.predict(observations).argmax(axis=1)
+        return float(
+            np.mean(
+                safe_action_masks[np.arange(len(predictions)), predictions]
+                > 0.5
+            )
+        )
 
     def update_target(self) -> None:
         """Periodically synchronize the stable target with learned weights."""

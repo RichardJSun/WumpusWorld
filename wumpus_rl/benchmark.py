@@ -35,8 +35,13 @@ def run_episode(
     board: Board | None = None,
     seed: int = 0,
     safety_shield: bool = False,
+    death_reward: float = -100.0,
 ) -> EpisodeResult:
-    env = WumpusWorldEnv(board=board, pit_probability=0.15)
+    env = WumpusWorldEnv(
+        board=board,
+        pit_probability=0.15,
+        death_reward=death_reward,
+    )
     observation, _ = env.reset(seed=seed)
     shield = NoGuessExpert(size=env.size) if safety_shield else None
     episode_return = 0.0
@@ -81,6 +86,7 @@ def main() -> None:
     parser.add_argument("--episodes", type=int, default=1_000)
     parser.add_argument("--seed", type=int, default=1_000_000)
     parser.add_argument("--safety-shield", action="store_true")
+    parser.add_argument("--death-reward", type=float, default=-100.0)
     args = parser.parse_args()
 
     agent = DQNAgent.load(args.checkpoint)
@@ -91,6 +97,7 @@ def main() -> None:
             agent,
             seed=args.seed + offset,
             safety_shield=args.safety_shield,
+            death_reward=args.death_reward,
         )
         outcomes[result.outcome] += 1
         returns.append(result.episode_return)
@@ -115,6 +122,7 @@ def main() -> None:
                 agent,
                 board=board,
                 safety_shield=args.safety_shield,
+                death_reward=args.death_reward,
             )
             for board in boards
         ]

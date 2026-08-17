@@ -302,3 +302,109 @@ raised success from 94.4% to 95.2%, eliminated deaths, and produced 4.8%
 timeouts. A shield can convert an unsafe move into a chance to recover, but it
 is still a strict safety mechanism rather than a substitute for learning a
 progress-making policy.
+
+## 2026-07-29: Safe-action loss and DAgger corrections
+
+### Method
+
+Perfect expert trajectories do not contain many recovery states: the expert
+rarely makes the mistakes that put a neural policy off its preferred route.
+This experiment keeps the original preferred-action cross-entropy loss and
+adds two changes:
+
+- a safe-mass loss additionally moves probability away from actions the
+  logical expert cannot certify;
+- three DAgger rounds let the current neural policy play 250 episodes, ask the
+  expert to label every reached observation, aggregate those labels, and apply
+  1,000 more imitation updates per round.
+
+The probability of executing the expert action during the three collection
+rounds was 0.5, 0.25, and 0.125. Final evaluation was greedy and unshielded, so
+neither the expert nor an action mask was available to the model.
+
+DAgger rows are imitation labels only. They are marked separately from
+expert-executed transitions and never inserted into Bellman replay with a
+reward belonging to a different action.
+
+### Command
+
+```bash
+python -m wumpus_rl.train \
+  --episodes 5000 \
+  --seed SEED \
+  --lesson-curriculum \
+  --expert-pretrain-episodes 500 \
+  --expert-pretrain-steps 2000 \
+  --unsafe-action-weight 1 \
+  --dagger-rounds 3 \
+  --dagger-episodes-per-round 250 \
+  --dagger-steps-per-round 1000 \
+  --dagger-initial-expert-probability 0.5 \
+  --output checkpoints/wumpus_dagger_dqn.npz
+```
+
+### Common 1,000-board holdout
+
+| Seed | Success | Death | Timeout | Mean return | Lessons | `hard1` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 7 | 95.1% | 1.8% | 3.1% | 105.48 | 9/9 | 22-step success |
+| 17 | 93.4% | 1.3% | 5.3% | 101.67 | 9/9 | 22-step success |
+| 27 | 95.3% | 1.1% | 3.6% | 106.16 | 9/9 | 22-step success |
+| **Mean** | **94.6%** | **1.4%** | **4.0%** | **104.44** | **9/9** | **success** |
+
+Compared with expert behavior cloning plus DQN, DAgger improved mean success
+from 93.1% to 94.6%, cut deaths from 2.8% to 1.4%, and raised mean return from
+100.65 to 104.44. Timeout frequency was nearly unchanged.
+
+The seed-7 safe-action-loss control without DAgger reached 91.9% success, 3.2%
+death, and 4.9% timeout. The matching DAgger model reached 95.1%, 1.8%, and
+3.1%. This indicates that merely reshaping the imitation loss was not enough;
+labeling states from the learner's own distribution supplied the measured
+improvement.
+
+The best unshielded seed was seed 27 at 95.3%. Adding the optional safety
+shield raised it to 95.7%, eliminated deaths, and changed the remaining 4.3%
+to timeouts.
+
+## 2026-08-17: Death-reward magnitude
+
+### What the assignment means
+
+The environment returns one reward per action. `reward = -100` fixes the final
+death transition at `-100`; it does not replace rewards from previous actions.
+For example, a `+1` safe exploration step followed by death has an episode
+return of `-99`. Changing the line to `reward -= 100` would only make the final
+transition `-101` because that action starts at `-1`.
+
+The terminal value is now configurable with `--death-reward`. Positive values
+are rejected. The historical `-100` remains the conservative default.
+
+A loose upper bound for a successful 4x4 episode is about `+143`: `+100` for
+returning home, `+19` on the gold step, at most fourteen `+1` first visits, and
+`+10` net for a useful Wumpus shot, before unavoidable turn costs. This makes
+`-25` and `-50` meaningfully smaller risks than `-100`, unlike `-101`.
+
+### Three-seed common holdout
+
+All models used the same 5,000-episode DAgger configuration and were evaluated
+greedily on the same 1,000 random boards per seed. Mean return is omitted
+because changing the death reward changes the return scale itself.
+
+| Death reward | Success | Death | Timeout | Fixed lessons across seeds | `hard1` |
+|---:|---:|---:|---:|---:|---:|
+| -100 | 94.6% | 1.4% | 4.0% | 27/27 | 3/3 |
+| -50 | **95.2%** | **1.1%** | 3.7% | 25/27 | 3/3 |
+| -25 | 95.0% | 1.7% | **3.3%** | **27/27** | 3/3 |
+
+The lower penalties modestly encouraged completion. `-50` had the best random
+board average and lowest death rate, but seed 7 and seed 17 each timed out on
+one pit lesson. `-25` converted more timeouts into completions while preserving
+all lessons, at the cost of 0.3 percentage points more deaths than `-100`.
+
+For that reason, `-25` is the completion-oriented recommendation, while
+`-100` remains the safer default. The result is not monotonic: neural training
+noise and approximation mean that a smaller penalty does not mechanically
+produce a fixed increase in either exploration or deaths.
+
+The best `-25` seed reached 95.5% unshielded. Its optional safety-shield result
+was 96.3% success, zero deaths, and 3.7% timeouts.

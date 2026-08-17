@@ -23,10 +23,15 @@ def main(
     seed: int,
     board_file: Path | None,
     safety_shield: bool,
+    death_reward: float = -100.0,
 ) -> None:
     agent = DQNAgent.load(checkpoint)
     board = read_board(board_file) if board_file is not None else None
-    env = WumpusWorldEnv(render_mode="ansi", board=board)
+    env = WumpusWorldEnv(
+        render_mode="ansi",
+        board=board,
+        death_reward=death_reward,
+    )
     observation, _ = env.reset(seed=seed)
     shield = NoGuessExpert(size=env.size) if safety_shield else None
     total_reward = 0.0
@@ -59,6 +64,7 @@ if __name__ == "__main__":
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--board-file", type=Path)
+    parser.add_argument("--death-reward", type=float, default=-100.0)
     parser.add_argument(
         "--safety-shield",
         action="store_true",
@@ -70,4 +76,5 @@ if __name__ == "__main__":
         arguments.seed,
         arguments.board_file,
         arguments.safety_shield,
+        arguments.death_reward,
     )

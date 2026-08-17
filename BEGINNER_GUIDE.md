@@ -287,3 +287,43 @@ Safety shield:    "never allow an action not logically certified"
 
 The neural policy is evaluated without the expert or safety shield unless a
 command explicitly includes `--safety-shield`.
+
+## 11. DAgger: let the student show the teacher its mistakes
+
+Perfect demonstrations have a blind spot. The expert stays on a good route, so
+the dataset contains few examples of what to do after a neural-network mistake.
+At evaluation time, one wrong turn can place the network in exactly such an
+unfamiliar observation.
+
+DAgger stands for **Dataset Aggregation**. One round does this:
+
+```text
+neural policy plays a board
+        ↓
+expert labels every observation the policy reaches
+        ↓
+new labels are added to the original demonstrations
+        ↓
+network studies the larger dataset
+```
+
+Early rounds sometimes execute the expert's action so the learner does not
+immediately wander too far from useful states. Later rounds use the neural
+policy more often. In the measured experiment, the chance of executing the
+expert was 50%, then 25%, then 12.5%. The expert is still absent during final
+evaluation.
+
+Each label now teaches two related ideas:
+
+1. **Preferred action:** which safe action makes the best progress.
+2. **Safe set:** which actions avoid an unverified pit or Wumpus.
+
+For example, turning the longer way may be safe but inefficient, while moving
+forward into an uncertain square may be deadly. The loss still prefers the
+expert's efficient turn, but penalizes the uncertain forward move more
+strongly than the alternate safe turn.
+
+DAgger labels are not automatically valid DQN transitions. If the expert says
+`TURN_LEFT` but the neural policy actually executes `FORWARD`, the observed
+reward belongs to `FORWARD`. The code therefore uses that row for imitation
+only and keeps it out of Bellman replay.

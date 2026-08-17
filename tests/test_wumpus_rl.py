@@ -7,9 +7,10 @@ from gymnasium.utils.env_checker import check_env
 
 from wumpus_rl.demonstrations import (
     DemonstrationDataset,
+    collect_dagger_labels,
     generate_demonstrations,
 )
-from wumpus_rl.dqn import DQNAgent
+from wumpus_rl.dqn import DQNAgent, ReplayBuffer
 from wumpus_rl.env import Action, WumpusWorldEnv
 from wumpus_rl.expert import NoGuessExpert
 from wumpus_rl.scenarios import (
@@ -143,6 +144,27 @@ class WumpusWorldEnvTest(unittest.TestCase):
         self.assertTrue(terminated)
         self.assertFalse(truncated)
         self.assertTrue(info["is_success"])
+
+    def test_death_reward_is_fixed_but_earlier_progress_remains_in_return(
+        self,
+    ) -> None:
+        env = WumpusWorldEnv(
+            death_reward=-40.0,
+            board=PIT_LESSON_BOARDS[0],
+        )
+        env.reset(seed=1)
+
+        _, safe_reward, _, _, _ = env.step(Action.FORWARD)
+        _, death_reward, terminated, _, _ = env.step(Action.FORWARD)
+
+        self.assertEqual(safe_reward, 1.0)
+        self.assertEqual(death_reward, -40.0)
+        self.assertEqual(safe_reward + death_reward, -39.0)
+        self.assertTrue(terminated)
+
+    def test_positive_death_reward_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "death_reward"):
+            WumpusWorldEnv(death_reward=1.0)
 
     def test_new_safe_square_after_gold_gets_no_exploration_bonus(self) -> None:
         env = WumpusWorldEnv(
@@ -443,6 +465,25 @@ class NoGuessExpertTest(unittest.TestCase):
         self.assertIsNone(decision.action)
         self.assertEqual(decision.reason, "no provably safe progress action")
 
+    def test_wasted_arrow_does_not_make_possible_wumpus_squares_safe(self) -> None:
+        env = WumpusWorldEnv(board=EMPTY_GOLD_BOARDS[0])
+        observation, _ = env.reset(seed=1)
+        expert = NoGuessExpert()
+        decision = expert.decide(observation)
+        # Deliberately simulate a neural-policy mistake rather than the
+        # expert's preferred action.
+        expert.record_action(Action.SHOOT, decision)
+        observation, _, _, _, _ = env.step(Action.SHOOT)
+
+        after_shot = expert.decide(observation).knowledge
+
+        self.assertFalse(after_shot.has_arrow)
+        self.assertIsNone(expert.killed_wumpus)
+        self.assertTrue(after_shot.possible_wumpus)
+        self.assertTrue(
+            after_shot.safe.isdisjoint(after_shot.possible_wumpus)
+        )
+
 
 class DemonstrationLearningTest(unittest.TestCase):
     def test_generated_demonstrations_are_successful_safe_transitions(self) -> None:
@@ -471,6 +512,7 @@ class DemonstrationLearningTest(unittest.TestCase):
         np.testing.assert_array_equal(
             loaded.safe_action_masks, original.safe_action_masks
         )
+        np.testing.assert_array_equal(loaded.replay_mask, original.replay_mask)
 
     def test_behavior_cloning_learns_expert_action_labels(self) -> None:
         dataset = generate_demonstrations(32, seed=456)
@@ -481,14 +523,44 @@ class DemonstrationLearningTest(unittest.TestCase):
         )
 
         for _ in range(600):
-            observations, actions = dataset.sample(64, rng)
-            agent.learn_from_demonstrations(observations, actions)
+            observations, actions, safe_masks = dataset.sample(64, rng)
+            agent.learn_from_demonstrations(
+                observations, actions, safe_masks
+            )
 
         final_accuracy = agent.imitation_accuracy(
             dataset.observations, dataset.actions
         )
+        safe_accuracy = agent.safe_action_accuracy(
+            dataset.observations, dataset.safe_action_masks
+        )
         self.assertGreater(final_accuracy, 0.90)
         self.assertGreater(final_accuracy, initial_accuracy + 0.50)
+        self.assertGreater(safe_accuracy, 0.98)
+
+    def test_dagger_rows_are_labels_but_not_false_replay_transitions(self) -> None:
+        original = generate_demonstrations(8, seed=10)
+        agent = DQNAgent(74, 4, seed=10)
+        collection = collect_dagger_labels(
+            agent,
+            8,
+            seed=20,
+            expert_action_probability=0.0,
+        )
+        aggregate = original.extend(collection.dataset)
+        replay = ReplayBuffer(10_000, 74)
+        aggregate.add_to_replay(replay)
+
+        self.assertGreater(collection.dataset.size, 0)
+        self.assertEqual(int(collection.dataset.replay_mask.sum()), 0)
+        self.assertEqual(replay.size, int(original.replay_mask.sum()))
+        chosen_are_safe = collection.dataset.safe_action_masks[
+            np.arange(collection.dataset.size),
+            collection.dataset.actions,
+        ]
+        np.testing.assert_array_equal(
+            chosen_are_safe, np.ones(collection.dataset.size)
+        )
 
     def test_dqn_action_mask_applies_to_exploration_and_greedy_actions(self) -> None:
         agent = DQNAgent(74, 4, seed=1)

@@ -46,6 +46,7 @@ class WumpusWorldEnv(gym.Env[np.ndarray, int]):
         size: int = 4,
         pit_probability: float = 0.15,
         max_steps: int = 100,
+        death_reward: float = -100.0,
         turn_spam_penalty: float = 1.0,
         revisit_move_reward: float = 0.0,
         board: Sequence[str] | None = None,
@@ -56,6 +57,8 @@ class WumpusWorldEnv(gym.Env[np.ndarray, int]):
             raise ValueError("size must be at least 2")
         if not 0.0 <= pit_probability < 1.0:
             raise ValueError("pit_probability must be in [0, 1)")
+        if death_reward > 0.0:
+            raise ValueError("death_reward must be non-positive")
         if turn_spam_penalty < 0.0:
             raise ValueError("turn_spam_penalty must be non-negative")
         if not -1.0 <= revisit_move_reward <= 0.0:
@@ -66,6 +69,7 @@ class WumpusWorldEnv(gym.Env[np.ndarray, int]):
         self.size = size
         self.pit_probability = pit_probability
         self.max_steps = max_steps
+        self.death_reward = death_reward
         self.turn_spam_penalty = turn_spam_penalty
         self.revisit_move_reward = revisit_move_reward
         self.fixed_board = tuple(board) if board is not None else None
@@ -196,7 +200,10 @@ class WumpusWorldEnv(gym.Env[np.ndarray, int]):
                 if self.position in self.pits or (
                     self.wumpus_alive and self.position == self.wumpus
                 ):
-                    reward = -100.0
+                    # This is the reward for the terminal transition, not the
+                    # accumulated episode return. Earlier rewards remain in
+                    # the episode total maintained by the training loop.
+                    reward = self.death_reward
                     terminated = True
                 elif not self.has_gold and self.position == self.gold:
                     self.has_gold = True

@@ -15,7 +15,11 @@ from pathlib import Path
 
 import numpy as np
 
-from .demonstrations import DemonstrationDataset, generate_demonstrations
+from .demonstrations import (
+    DemonstrationDataset,
+    collect_dagger_labels,
+    generate_demonstrations,
+)
 from .dqn import DQNAgent, ReplayBuffer, linear_epsilon
 from .env import Action, WumpusWorldEnv
 from .expert import ExpertDecision, NoGuessExpert
@@ -190,6 +194,7 @@ def environment_for_stage(
     turn_spam_penalty: float,
     revisit_move_reward: float,
     episode: int,
+    death_reward: float = -100.0,
 ) -> WumpusWorldEnv:
     board = stage.board
     if stage.boards is not None:
@@ -206,6 +211,7 @@ def environment_for_stage(
     return WumpusWorldEnv(
         pit_probability=stage.pit_probability,
         max_steps=max_steps,
+        death_reward=death_reward,
         turn_spam_penalty=turn_spam_penalty,
         revisit_move_reward=revisit_move_reward,
         board=board,
@@ -246,6 +252,7 @@ def evaluate(
     max_steps: int,
     turn_spam_penalty: float,
     revisit_move_reward: float,
+    death_reward: float = -100.0,
     safety_shield: bool = False,
 ) -> tuple[float, float]:
     """Measure a greedy policy without exploration or weight updates."""
@@ -254,6 +261,7 @@ def evaluate(
         board=board,
         pit_probability=pit_probability,
         max_steps=max_steps,
+        death_reward=death_reward,
         turn_spam_penalty=turn_spam_penalty,
         revisit_move_reward=revisit_move_reward,
     )
@@ -299,6 +307,30 @@ def safety_decision_and_mask(
     return decision, mask
 
 
+def train_imitation_steps(
+    agent: DQNAgent,
+    demonstrations: DemonstrationDataset,
+    steps: int,
+    batch_size: int,
+    unsafe_action_weight: float,
+    rng: np.random.Generator,
+) -> float:
+    """Run a requested number of safe-action-aware supervised updates."""
+
+    loss = float("nan")
+    for _ in range(steps):
+        observations, actions, safe_masks = demonstrations.sample(
+            batch_size, rng
+        )
+        loss = agent.learn_from_demonstrations(
+            observations,
+            actions,
+            safe_masks,
+            unsafe_action_weight,
+        )
+    return loss
+
+
 def train(args: argparse.Namespace) -> tuple[float, float]:
     if args.expert_pretrain_episodes < 0:
         raise ValueError("--expert-pretrain-episodes must be non-negative")
@@ -306,6 +338,18 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
         raise ValueError("--expert-pretrain-steps must be non-negative")
     if not 0.0 <= args.expert_retention_probability <= 1.0:
         raise ValueError("--expert-retention-probability must be in [0, 1]")
+    if args.unsafe_action_weight < 0.0:
+        raise ValueError("--unsafe-action-weight must be non-negative")
+    if args.dagger_rounds < 0:
+        raise ValueError("--dagger-rounds must be non-negative")
+    if args.dagger_episodes_per_round < 1:
+        raise ValueError("--dagger-episodes-per-round must be positive")
+    if args.dagger_steps_per_round < 0:
+        raise ValueError("--dagger-steps-per-round must be non-negative")
+    if not 0.0 <= args.dagger_initial_expert_probability <= 1.0:
+        raise ValueError(
+            "--dagger-initial-expert-probability must be in [0, 1]"
+        )
     if (
         args.expert_dataset is not None
         and args.expert_pretrain_episodes > 0
@@ -313,6 +357,10 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
         raise ValueError(
             "choose either --expert-dataset or --expert-pretrain-episodes"
         )
+    if args.dagger_rounds > 0 and (
+        args.expert_dataset is None and args.expert_pretrain_episodes == 0
+    ):
+        raise ValueError("DAgger requires an expert dataset or pretraining episodes")
     if args.curriculum and args.lesson_curriculum:
         raise ValueError("choose either --curriculum or --lesson-curriculum")
     if (args.curriculum or args.lesson_curriculum) and args.board_file is not None:
@@ -332,11 +380,13 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
             args.turn_spam_penalty,
             args.revisit_move_reward,
             1,
+            death_reward=args.death_reward,
         )
         if current_stage is not None
         else WumpusWorldEnv(
             pit_probability=args.pit_probability,
             max_steps=args.max_steps,
+            death_reward=args.death_reward,
             turn_spam_penalty=args.turn_spam_penalty,
             revisit_move_reward=args.revisit_move_reward,
             board=args.board_file,
@@ -376,35 +426,104 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
             seed=args.seed + 3_000_000,
             pit_probability=args.pit_probability,
             max_steps=args.max_steps,
+            death_reward=args.death_reward,
             turn_spam_penalty=args.turn_spam_penalty,
             revisit_move_reward=args.revisit_move_reward,
         )
 
     if demonstrations is not None:
-        demonstrations.add_to_replay(replay)
-
         # This is the RL analogue of supervised fine-tuning: repeatedly show
         # an observation and directly train the expert's action to receive the
         # largest network output. No rewards are needed for these updates.
-        for _ in range(args.expert_pretrain_steps):
-            demo_observations, demo_actions = demonstrations.sample(
-                args.batch_size, rng
-            )
-            last_imitation_loss = agent.learn_from_demonstrations(
-                demo_observations, demo_actions
-            )
+        last_imitation_loss = train_imitation_steps(
+            agent,
+            demonstrations,
+            args.expert_pretrain_steps,
+            args.batch_size,
+            args.unsafe_action_weight,
+            rng,
+        )
         agent.update_target()
         accuracy = agent.imitation_accuracy(
             demonstrations.observations,
             demonstrations.actions,
         )
+        safe_accuracy = agent.safe_action_accuracy(
+            demonstrations.observations,
+            demonstrations.safe_action_masks,
+        )
         print(
             f"expert_transitions={demonstrations.size} "
             f"pretrain_steps={args.expert_pretrain_steps} "
             f"imitation_loss={last_imitation_loss:.4f} "
-            f"training_accuracy={accuracy:.1%}",
+            f"preferred_accuracy={accuracy:.1%} "
+            f"safe_accuracy={safe_accuracy:.1%}",
             flush=True,
         )
+
+        for dagger_round in range(args.dagger_rounds):
+            expert_probability = (
+                args.dagger_initial_expert_probability
+                * (0.5 ** dagger_round)
+            )
+            collection = collect_dagger_labels(
+                agent,
+                args.dagger_episodes_per_round,
+                seed=(
+                    args.seed
+                    + 4_000_000
+                    + dagger_round * args.dagger_episodes_per_round
+                ),
+                expert_action_probability=expert_probability,
+                pit_probability=args.pit_probability,
+                max_steps=args.max_steps,
+                death_reward=args.death_reward,
+                turn_spam_penalty=args.turn_spam_penalty,
+                revisit_move_reward=args.revisit_move_reward,
+            )
+            new_labels = collection.dataset.size
+            demonstrations = demonstrations.extend(collection.dataset)
+            last_imitation_loss = train_imitation_steps(
+                agent,
+                demonstrations,
+                args.dagger_steps_per_round,
+                args.batch_size,
+                args.unsafe_action_weight,
+                rng,
+            )
+            accuracy = agent.imitation_accuracy(
+                demonstrations.observations,
+                demonstrations.actions,
+            )
+            safe_accuracy = agent.safe_action_accuracy(
+                demonstrations.observations,
+                demonstrations.safe_action_masks,
+            )
+            readable_outcomes = ",".join(
+                f"{name}:{count}"
+                for name, count in sorted(collection.outcomes.items())
+            )
+            print(
+                f"dagger_round={dagger_round + 1} "
+                f"expert_probability={expert_probability:.3f} "
+                f"new_labels={new_labels} total_labels={demonstrations.size} "
+                f"rollout_outcomes={readable_outcomes} "
+                f"imitation_loss={last_imitation_loss:.4f} "
+                f"preferred_accuracy={accuracy:.1%} "
+                f"safe_accuracy={safe_accuracy:.1%}",
+                flush=True,
+            )
+            agent.update_target()
+
+        # Only rows actually executed by the expert are valid Bellman replay
+        # transitions. DAgger-only correction labels are excluded by replay_mask.
+        demonstrations.add_to_replay(replay)
+        if args.save_expert_dataset is not None:
+            demonstrations.save(args.save_expert_dataset)
+            print(
+                f"saved_expert_dataset={args.save_expert_dataset}",
+                flush=True,
+            )
 
     recent_returns: deque[float] = deque(maxlen=100)
     recent_successes: deque[float] = deque(maxlen=100)
@@ -431,6 +550,7 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
                     args.turn_spam_penalty,
                     args.revisit_move_reward,
                     episode,
+                    death_reward=args.death_reward,
                 )
             if episode == current_stage.start_episode:
                 if current_stage.mix_random:
@@ -519,11 +639,16 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
                     demonstrations is not None
                     and rng.random() < args.expert_retention_probability
                 ):
-                    demo_observations, demo_actions = demonstrations.sample(
-                        args.batch_size, rng
-                    )
+                    (
+                        demo_observations,
+                        demo_actions,
+                        demo_safe_masks,
+                    ) = demonstrations.sample(args.batch_size, rng)
                     last_imitation_loss = agent.learn_from_demonstrations(
-                        demo_observations, demo_actions
+                        demo_observations,
+                        demo_actions,
+                        demo_safe_masks,
+                        args.unsafe_action_weight,
                     )
 
             # A fixed target for several updates reduces feedback oscillation.
@@ -554,6 +679,7 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
                 board=None if stages is not None else args.board_file,
                 pit_probability=args.pit_probability,
                 max_steps=args.max_steps,
+                death_reward=args.death_reward,
                 turn_spam_penalty=args.turn_spam_penalty,
                 revisit_move_reward=args.revisit_move_reward,
                 safety_shield=args.safety_shield,
@@ -573,6 +699,7 @@ def train(args: argparse.Namespace) -> tuple[float, float]:
         board=None if stages is not None else args.board_file,
         pit_probability=args.pit_probability,
         max_steps=args.max_steps,
+        death_reward=args.death_reward,
         turn_spam_penalty=args.turn_spam_penalty,
         revisit_move_reward=args.revisit_move_reward,
         safety_shield=args.safety_shield,
@@ -588,6 +715,12 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--seed", type=int, default=7)
     result.add_argument("--pit-probability", type=float, default=0.15)
     result.add_argument("--max-steps", type=int, default=100)
+    result.add_argument(
+        "--death-reward",
+        type=float,
+        default=-100.0,
+        help="fixed terminal reward for entering a pit or live Wumpus square",
+    )
     result.add_argument(
         "--turn-spam-penalty",
         type=float,
@@ -651,6 +784,47 @@ def parser() -> argparse.ArgumentParser:
         type=int,
         default=2_000,
         help="supervised behavior-cloning updates before RL begins",
+    )
+    result.add_argument(
+        "--unsafe-action-weight",
+        type=float,
+        default=1.0,
+        help=(
+            "extra imitation-loss weight that ranks all expert-certified "
+            "actions above unsafe actions"
+        ),
+    )
+    result.add_argument(
+        "--dagger-rounds",
+        type=int,
+        default=0,
+        help="rounds of neural rollout plus expert correction labels",
+    )
+    result.add_argument(
+        "--dagger-episodes-per-round",
+        type=int,
+        default=250,
+        help="policy rollout episodes collected in each DAgger round",
+    )
+    result.add_argument(
+        "--dagger-steps-per-round",
+        type=int,
+        default=1_000,
+        help="imitation updates after adding each DAgger round",
+    )
+    result.add_argument(
+        "--dagger-initial-expert-probability",
+        type=float,
+        default=0.5,
+        help=(
+            "chance that DAgger executes the expert action in round one; "
+            "the chance halves each later round"
+        ),
+    )
+    result.add_argument(
+        "--save-expert-dataset",
+        type=Path,
+        help="save the expert plus DAgger aggregate dataset",
     )
     result.add_argument(
         "--expert-retention-probability",

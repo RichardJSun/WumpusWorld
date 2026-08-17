@@ -102,20 +102,27 @@ python -m wumpus_rl.train --episodes 10000 --curriculum \
 python -m wumpus_rl.train --episodes 10000 --lesson-curriculum \
   --output checkpoints/wumpus_lessons.npz
 
-# Recommended: imitate the logical expert, then fine-tune with DQN:
+# Recommended: imitate the expert, correct policy mistakes with DAgger,
+# then fine-tune with DQN:
 python -m wumpus_rl.train \
   --episodes 5000 \
   --lesson-curriculum \
+  --death-reward -25 \
   --expert-pretrain-episodes 500 \
   --expert-pretrain-steps 2000 \
-  --output checkpoints/wumpus_expert_dqn.npz
+  --dagger-rounds 3 \
+  --dagger-episodes-per-round 250 \
+  --dagger-steps-per-round 1000 \
+  --save-expert-dataset datasets/wumpus_dagger.npz \
+  --output checkpoints/wumpus_death25_dqn.npz
 ```
 
 The first equal-budget curriculum experiment was worse than vanilla training.
 The newer lesson curriculum learns all three required-shoot boards in tested
 seeds, although results still vary on the pit lessons and unseen boards. Adding
-expert behavior cloning raised three-seed mean success to 93.1% and solved
-every lesson plus `hard1`. See
+expert behavior cloning raised three-seed mean success to 93.1%. Adding DAgger
+raised it to 94.6%; using the measured `-25` death reward raised it to 95.0%
+while retaining every lesson plus `hard1`. See
 [`EXPERIMENTS.md`](EXPERIMENTS.md) for the measured results and interpretation.
 
 Training writes `checkpoints/wumpus_dqn.npz`. Watch one greedy episode with:
@@ -129,7 +136,8 @@ For a fixed-board checkpoint, pass the same `--board-file` to `play`.
 Run the common random holdout plus all lesson and `hard1` checks with:
 
 ```bash
-python -m wumpus_rl.benchmark checkpoints/wumpus_expert_dqn.npz
+python -m wumpus_rl.benchmark checkpoints/wumpus_death25_dqn.npz \
+  --death-reward -25
 ```
 
 The useful metric is evaluation success rate on unseen random boards, not
@@ -148,8 +156,17 @@ agent before transferring the action choices into Minecraft/BLE.
 | Kill Wumpus before collecting gold | +15 |
 | First safe visit before collecting gold | +2 |
 | Collect gold | +20 |
-| Die | -100 |
+| Die | -100 fixed terminal reward |
 | Return home with gold | +100 total |
+
+`--death-reward` changes the fixed reward on the terminal death transition.
+Rewards earned on earlier transitions remain part of the episode return. For
+example, a `+1` safe move followed by death at the default setting produces an
+episode return of `-99`, not `-100`.
+
+The default remains `-100` for conservative behavior. In the measured runs,
+`-25` slightly improved completion and preserved all fixed lessons; `-50`
+performed best on random boards but caused two models to forget one pit lesson.
 
 The random generator requires a no-guess safe path from home to gold. Every
 square on that path has no adjacent pit or live Wumpus, so its lack of breeze
@@ -220,14 +237,24 @@ python -m wumpus_rl.train \
 
 When `--expert-pretrain-episodes` is nonzero, training first uses supervised
 behavior cloning: the network is directly trained to rank the expert action
-highest. Demonstrations then seed replay memory. By default, every later DQN
-update is followed by one imitation update; weaker retention caused DQN to
-forget rare shooting and `hard1` behavior.
+highest. A second loss also teaches it to put its probability on the entire
+expert-certified safe set instead of an unsafe move or shot.
+
+With `--dagger-rounds`, the partially trained network then plays boards and the
+expert labels the states that the network actually reaches, including recovery
+states absent from perfect demonstrations. The measured configuration runs
+three rounds, executing an expert action with probabilities 0.5, 0.25, and
+0.125. DAgger correction rows are used only as supervised labels; they are not
+inserted into DQN replay as if the expert action had actually happened.
+
+Expert-executed demonstrations seed replay memory. By default, every later DQN
+update is followed by one imitation update over the full aggregated dataset;
+weaker retention caused DQN to forget rare shooting and `hard1` behavior.
 
 `--safety-shield` can additionally mask uncertified forward moves and shots
 during training, evaluation, or `play`. It guarantees the policy will not
 deliberately enter an unverified square, but it can convert a potential death
-into a timeout if the network keeps choosing turns. On the best measured model,
-the shield raised success from 94.4% to 95.2% while eliminating deaths. The
-main comparison table in [`EXPERIMENTS.md`](EXPERIMENTS.md) remains unshielded
-so it measures what each network learned by itself.
+into a timeout if the network keeps choosing turns. On the best measured `-25`
+model, the shield raised success from 95.5% to 96.3% while eliminating deaths.
+The main comparison table in [`EXPERIMENTS.md`](EXPERIMENTS.md) remains
+unshielded so it measures what each network learned by itself.

@@ -326,7 +326,10 @@ class NoGuessExpert:
                 break
 
         safe = cells - possible_pits
-        if has_arrow:
+        # Spending the arrow does not prove the Wumpus died. Only a shot that
+        # the expert had certified and recorded removes Wumpus danger. This is
+        # important during DAgger because the neural policy may waste its arrow.
+        if self.killed_wumpus is None:
             safe.difference_update(possible_wumpus)
 
         return ExpertKnowledge(
